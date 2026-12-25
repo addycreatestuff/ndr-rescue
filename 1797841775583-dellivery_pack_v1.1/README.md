@@ -1,8 +1,27 @@
-# Dellivery NDR rescue: pilot pack (v1.1) (India AI Open, Round 2, FDE Build)
+# NDR Rescue
 
-- client_brief.md: what Dellivery wants and the constraints.
-- kickoff_transcript.md: the kick-off call. Messy, like real ones.
-- ndr_events.jsonl: 2,000 NDR events as the TMS sandbox seeds them.
-- sample_conversations.jsonl: 300 customer conversations (English, Hindi, Hinglish, Tamil) with the gold outcome for each, for your eval harness. customer_turns are what the customer writes, in order; an empty list means the customer never replies.
+Agent that rescues failed cash-on-delivery shipments over chat and writes the result back to the TMS.
 
-TMS sandbox: https://d2fx6o52qv8n2b.cloudfront.net (docs at /). Create a key with POST /v1/sandbox/tenants. Each key gets its own copy of these 2,000 NDR events, with its own AWB and NDR id prefix and fresh attempt times.
+## Status
+
+- M1 discovery note: [docs/discovery.md](docs/discovery.md)
+- M2 TMS client: endpoints, retries, rate limit, pagination and idempotent writes, tested against a fake TMS. Not yet run against the sandbox.
+- M3 to M6: not started.
+
+## Setup
+
+Python 3.8 or later.
+
+    python3 -m venv .venv
+    source .venv/bin/activate        # Windows: .venv\Scripts\activate
+    pip install -r requirements.txt
+
+## Test
+
+    python -m unittest -v
+
+## Check the sandbox
+
+    python -m scripts.explore_sandbox
+
+Creates an API key in `.env` (not committed) and prints response shapes.

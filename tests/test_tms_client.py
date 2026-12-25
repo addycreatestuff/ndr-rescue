@@ -1,5 +1,5 @@
-import json, os, tempfile, unittest
-from tms_client import TMSClient, RateLimiter, Rejected, Unavailable
+import datetime, json, os, tempfile, unittest
+from ndr_rescue.tms_client import TMSClient, RateLimiter, Rejected, Unavailable, allowed_dates
 
 
 class FakeTMS:
@@ -13,8 +13,8 @@ class FakeTMS:
         if fault == "422":
             return 422, {}, b"unserviceable pincode"
         if method == "GET":
-            second = "cursor=c2" in url
-            page = {"data": [2] if second else [1], "next_cursor": None if second else "c2"}
+            second = "page=2" in url
+            page = {"data": [2] if second else [1], "next_page": None if second else 2}
             return 200, {}, json.dumps(page).encode()
         key = headers["Idempotency-Key"]
         if not (self.honours and key in self.keys):
@@ -103,6 +103,22 @@ class Tests(unittest.TestCase):
         self.assertEqual(k.now, 0)
         r.acquire()
         self.assertEqual(k.now, 61)
+
+    def test_endpoint_paths(self):
+        seen = []
+        def tms(method, url, headers, body):
+            seen.append((method, url[len("http://x"):], "Idempotency-Key" in headers))
+            return 200, {}, b"{}"
+        c = self.client(tms)
+        c.reattempt("A/1", "d1", "2026-12-28", "morning")
+        c.opt_out("A2", "d2")
+        self.assertEqual(seen, [("POST", "/v1/shipments/A%2F1/reattempt", True),
+                                ("POST", "/v1/shipments/A2/opt-out", True)])
+
+    def test_no_sunday_reattempts(self):
+        saturday = datetime.date(2026, 12, 26)
+        self.assertEqual(allowed_dates(saturday),
+                         ["2026-12-26", "2026-12-28", "2026-12-29"])
 
 
 if __name__ == "__main__":

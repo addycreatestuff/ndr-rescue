@@ -1,14 +1,21 @@
 """Resilient TMS client (stdlib only).
 
-Idempotency-Key: the TMS dedupes on it (kick-off call, Karan). The `applied`
-read-back before a retry is a second safeguard.
-
-UNVERIFIED against the sandbox docs: the Authorization header and the
-"data" / "next_cursor" / "cursor" pagination fields.
+Endpoints follow the sandbox docs. Not yet run against the sandbox, and the docs
+do not name the list field in a page of NDRs.
 """
 import hashlib, http.client, json, random, sqlite3, threading, time
 import urllib.error, urllib.parse, urllib.request
 from collections import deque
+from datetime import datetime, timedelta, timezone
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def allowed_dates(today=None):
+    """Re-attempt dates: today to 3 days ahead in IST, never Sunday."""
+    today = today or datetime.now(IST).date()
+    days = (today + timedelta(i) for i in range(4))
+    return [d.isoformat() for d in days if d.weekday() != 6]
 
 RETRYABLE = {408, 429, 500, 502, 503, 504}
 
@@ -63,11 +70,11 @@ def urllib_transport(method, url, headers, body):
 
 
 class TMSClient:
-    def __init__(self, base_url, api_key, applied, db_path="outbox.db",
+    def __init__(self, base_url, api_key, applied=None, db_path="outbox.db",
                  transport=urllib_transport, limiter=None, max_attempts=5,
                  sleep=time.sleep):
-        """applied(client, ndr_id, path, body) -> bool reads the TMS and says
-        whether this write already took effect."""
+        """applied(client, ndr_id, path, body) -> bool is an optional read-back
+        that says whether a write already took effect."""
         self.base, self.key, self.applied = base_url.rstrip("/"), api_key, applied
         self.transport, self.max_attempts, self.sleep = transport, max_attempts, sleep
         self.limiter = limiter or limiter_for(api_key)
@@ -115,17 +122,61 @@ class TMSClient:
         return self._send("GET", path + query, priority=priority)
 
     def paginate(self, path, params=None):
-        params, seen = dict(params or {}), set()
+        params = {"per_page": 50, **(params or {}), "page": 1}
         while True:
             page = self.get(path, params, priority=False)
-            yield from page["data"]
-            cursor = page.get("next_cursor")
-            if not cursor:
+            lists = [v for v in page.values() if isinstance(v, list)]
+            if len(lists) != 1 or "next_page" not in page:
+                raise Unavailable("unexpected page shape")
+            yield from lists[0]
+            following = page["next_page"]
+            if following is None:
                 return
-            if cursor in seen:
-                raise Unavailable("pagination cursor repeated")
-            seen.add(cursor)
-            params["cursor"] = cursor
+            if following <= params["page"]:
+                raise Unavailable("pagination did not advance")
+            params["page"] = following
+
+    # ---- endpoints ----
+    def list_ndrs(self, status="open"):
+        return self.paginate("/v1/ndr", {"status": status})
+
+    def get_ndr(self, awb):
+        return self.get("/v1/ndr", {"awb": awb})
+
+    def shipment(self, awb):
+        return self.get(self._shipment(awb))
+
+    def pincode(self, pincode):
+        return self.get("/v1/pincodes/" + urllib.parse.quote(str(pincode), safe=""))
+
+    def register_webhook(self, url):
+        return self._send("POST", "/v1/webhooks", {"url": url})
+
+    @staticmethod
+    def _shipment(awb, action=""):
+        path = "/v1/shipments/" + urllib.parse.quote(awb, safe="")
+        return f"{path}/{action}" if action else path
+
+    def _act(self, awb, decision_id, topic, action, body):
+        return self.write(awb, decision_id, topic, self._shipment(awb, action), body)
+
+    def reattempt(self, awb, decision_id, date, slot, note=""):
+        return self._act(awb, decision_id, "next_step", "reattempt",
+                         {"date": date, "slot": slot, "note": note})
+
+    def update_address(self, awb, decision_id, line1, landmark, city, pincode):
+        return self._act(awb, decision_id, "address", "address",
+                         {"line1": line1, "landmark": landmark, "city": city,
+                          "pincode": pincode})
+
+    def set_prepaid(self, awb, decision_id):
+        return self._act(awb, decision_id, "payment", "payment-mode", {"mode": "prepaid"})
+
+    def rto(self, awb, decision_id, reason):
+        return self._act(awb, decision_id, "next_step", "rto", {"reason": reason})
+
+    def opt_out(self, awb, decision_id):
+        return self._act(awb, decision_id, "opt_out", "opt-out", {})
 
     # ---- write-backs ----
     def write(self, ndr_id, decision_id, topic, path, body):
@@ -156,7 +207,7 @@ class TMSClient:
             return self._deliver(key, ndr_id, path, body, resumed=False)
 
     def _deliver(self, key, ndr_id, path, body, resumed):
-        done = lambda: self.applied(self, ndr_id, path, body)
+        done = lambda: bool(self.applied and self.applied(self, ndr_id, path, body))
         try:
             if resumed and done():
                 response = {}
