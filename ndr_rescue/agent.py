@@ -26,6 +26,7 @@ class Conversation:
         preferred = ndr["customer"].get("preferred_language")
         self.lang = preferred if preferred in LANGS else "en"
         self.turns, self.pins = [], {}
+        self.actions = []  # writes made, for the timeline
         self.status, self.date = "open", None  # open | resolved | handoff | closed
         self.decisions = self.misses = 0
         self.reminded = self.replied = False
@@ -125,14 +126,17 @@ class Conversation:
                 self.tms.rto(awb, decision, "customer confirmed")
             else:
                 self.tms.opt_out(awb, decision)
-        except (Rejected, Unavailable):
+        except (Rejected, Unavailable) as e:
+            self.actions.append(f"{action}: {type(e).__name__}")
             if action != "opt_out":  # opt-out: stay silent even if the save is late
                 raise
+        else:
+            self.actions.append(f"{action}: saved")
 
     def _serviceable(self, pincode):
         if pincode not in self.pins:
-            try:  # response field not yet confirmed against the sandbox
-                self.pins[pincode] = self.tms.pincode(pincode).get("serviceable") is not False
+            try:
+                self.pins[pincode] = self.tms.pincode(pincode).get("serviceable") is True
             except Rejected:
                 self.pins[pincode] = False
         return self.pins[pincode]

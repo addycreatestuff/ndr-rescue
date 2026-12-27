@@ -1,11 +1,12 @@
 """Web chat and test hooks.  Run: python -m ndr_rescue.server
 Settings (environment or .env): TMS_API_KEY, EVAL_HOOKS=1, HOST, PORT.
 """
-import json, os, re, threading
+import json, os, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .agent import Conversation
+from .store import Store, phone_hash
 from .tms_client import TMSClient
 
 BASE = "https://d2fx6o52qv8n2b.cloudfront.net"
@@ -32,15 +33,17 @@ def find(value, *keys):
 
 
 class App:
-    def __init__(self, client_factory):
-        self.factory, self.clients, self.chats = client_factory, {}, {}
-        self.lock = threading.Lock()
+    def __init__(self, client_factory, store=None):
+        self.factory, self.clients, self.tenants = client_factory, {}, {}
+        self.store = store or Store()
+        self.lock, self.chat_locks = threading.Lock(), {}
 
     def client(self, key):
         with self.lock:
             if key not in self.clients:
-                self.clients[key] = self.factory(key)
-                threading.Thread(target=self.clients[key].replay, daemon=True).start()
+                tms = self.clients[key] = self.factory(key)
+                self.tenants[getattr(tms, "tenant", key)] = tms
+                threading.Thread(target=tms.replay, daemon=True).start()
             return self.clients[key]
 
     def start(self, key, awb):
@@ -50,14 +53,56 @@ class App:
             raise LookupError("no NDR found for that AWB")
         ndr.setdefault("brand", "Dellivery")
         ndr.setdefault("customer", {})
+        phone = ndr["customer"].get("phone")
+        ndr["phone_hash"] = phone and phone_hash(phone)
         chat = Conversation(tms, ndr)
-        self.chats[chat.id] = chat, threading.Lock()
-        return {"conversation_id": chat.id, "awb": awb, "messages": wrap(chat.start())}
+        if tms.shipment(awb).get("opted_out") or self.store.is_blocked(ndr["phone_hash"]):
+            chat.status, replies = "closed", []  # never message after STOP
+            self.store.log(chat, "not contacted", "opted out")
+        else:
+            replies = chat.start()
+        self.record(chat, replies)
+        return {"conversation_id": chat.id, "awb": awb, "messages": wrap(replies)}
+
+    def record(self, chat, replies):
+        for action in chat.actions:
+            self.store.log(chat, "tms", action)
+            if action.startswith("opt_out"):
+                self.store.block(chat.ndr.get("phone_hash"))
+        for reply in replies:
+            self.store.log(chat, "agent", reply)
+        self.store.log(chat, "status", chat.status)
+        tenant = next(t for t, c in self.tenants.items() if c is chat.tms)
+        self.store.save(chat, tenant)
+
+    def turn(self, chat_id, text=None):
+        """A customer message, or a reminder check when text is None."""
+        with self.lock:
+            lock = self.chat_locks.setdefault(chat_id, threading.Lock())
+        with lock:
+            chat = self.store.load(chat_id, self.tenants)
+            if text is None:
+                before = chat.status, chat.reminded
+                replies = chat.reminder()
+                if before == (chat.status, chat.reminded):
+                    return []
+            else:
+                self.store.log(chat, "customer", text)
+                replies = chat.receive(text)
+            self.record(chat, replies)
+            return replies
 
     def message(self, chat_id, text):
-        chat, lock = self.chats[chat_id]
-        with lock:
-            return {"messages": wrap(chat.receive(text))}
+        return {"messages": wrap(self.turn(chat_id, text))}
+
+    def remind_forever(self, minutes):
+        while True:
+            time.sleep(30)
+            for chat_id in self.store.quiet_since(time.time() - minutes * 60):
+                try:
+                    self.turn(chat_id)
+                except KeyError:
+                    pass  # belongs to a key not loaded since the restart
 
     def route(self, path, body):
         hooks = os.environ.get("EVAL_HOOKS") == "1"
@@ -77,7 +122,8 @@ class App:
         if path == "/api/chat/message":
             return self.message(body["conversation_id"], body["text"])
         if path == "/api/chat/shipment":
-            return self.client(key).shipment(body["awb"])
+            return {"tms": self.client(key).shipment(body["awb"]),
+                    "agent_timeline": self.store.timeline(body["awb"])}
         raise FileNotFoundError
 
 
@@ -126,5 +172,9 @@ if __name__ == "__main__":
         raise SystemExit("No TMS_API_KEY. Run: python -m scripts.explore_sandbox")
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", 8000))
+    app = App(lambda key: TMSClient(BASE, key))
+    app.client(os.environ["TMS_API_KEY"])  # so saved chats can resume
+    minutes = float(os.environ.get("REMIND_AFTER_MIN", 30))
+    threading.Thread(target=app.remind_forever, args=(minutes,), daemon=True).start()
     print(f"Open http://{host}:{port}")
-    make_server(App(lambda key: TMSClient(BASE, key)), host, port).serve_forever()
+    make_server(app, host, port).serve_forever()

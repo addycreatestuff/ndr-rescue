@@ -5,9 +5,10 @@ Agent that rescues failed cash-on-delivery shipments over chat and writes the re
 ## Status
 
 - M1 discovery note: [docs/discovery.md](docs/discovery.md)
-- M2 TMS client: endpoints, retries, rate limit, pagination and idempotent writes, tested against a fake TMS. Not yet run against the sandbox.
-- M3 conversation agent: replies in four languages, confirmation, TMS write-back and reminder logic, tested against a pretend TMS. No web API or web chat yet, and nothing triggers the reminder.
-- M4 to M6: not started.
+- M2 TMS client: endpoints, retries, rate limit, pagination and idempotent writes, tested against a fake TMS; response fields and duplicate protection checked against the sandbox.
+- M3 conversation agent: replies in four languages, confirmation, TMS write-back and reminder logic, tested against a pretend TMS. Browser chat, test hooks and reminder timer.
+- M4 timeline: saved conversations, per-shipment timeline, do-not-contact list.
+- M5 and M6: not started.
 
 ## Setup
 
@@ -26,6 +27,14 @@ Python 3.8 or later.
     python -m scripts.chat ADDRESS_ISSUE hi
 
 Writes are only printed. Type `quit` to leave.
+
+## Web chat
+
+Needs `TMS_API_KEY` in `.env` (the sandbox check below creates it).
+
+    python -m ndr_rescue.server
+
+Open http://127.0.0.1:8000. Set `EVAL_HOOKS=1` to enable `/api/eval/conversations`.
 
 ## Evaluate
 
