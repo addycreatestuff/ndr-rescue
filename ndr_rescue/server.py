@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .agent import Conversation
+from .smart import call_model
 from .store import Store, phone_hash
 from .tms_client import TMSClient
 from .understand import PROMISE, has
@@ -78,6 +79,8 @@ class App:
             self.store.log(chat, "tms", action)
             if action.startswith("opt_out"):
                 self.store.block(chat.ndr.get("phone_hash"))
+        for note in chat.notes:
+            self.store.log(chat, "guard", note)
         for reply in replies:
             self.store.log(chat, "agent", reply)
         self.store.log(chat, "status", chat.status)
@@ -266,6 +269,9 @@ if __name__ == "__main__":
         raise SystemExit("No TMS_API_KEY. Run: python -m scripts.explore_sandbox")
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", 8000))
+    if os.environ.get("LLM_API_KEY") and os.environ.get("LLM_MODEL"):
+        Conversation.ask = staticmethod(call_model)
+        print("AI model on:", os.environ["LLM_MODEL"])
     app = App(lambda key: TMSClient(BASE, key))
     app.client(os.environ["TMS_API_KEY"])  # so saved chats can resume
     minutes = float(os.environ.get("REMIND_AFTER_MIN", 30))

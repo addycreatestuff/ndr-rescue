@@ -2,9 +2,10 @@
 import re, uuid
 from datetime import datetime, timedelta
 
+from . import smart
 from .messages import DAY, LANGS, SLOT, say
 from .tms_client import IST, Rejected, Unavailable, allowed_dates
-from .understand import OPT_OUT, PROMISE, has, outcome
+from .understand import ABUSE, NO, OPT_OUT, PROMISE, has, outcome
 
 
 def language(text, current):
@@ -20,6 +21,8 @@ def language(text, current):
 
 
 class Conversation:
+    ask = None  # set to smart.call_model to use an AI model
+
     def __init__(self, tms, ndr, today=lambda: datetime.now(IST).date()):
         self.tms, self.ndr, self.today = tms, ndr, today
         self.id = uuid.uuid4().hex
@@ -27,6 +30,8 @@ class Conversation:
         self.lang = preferred if preferred in LANGS else "en"
         self.turns, self.pins = [], {}
         self.actions = []  # writes made, for the timeline
+        self.notes, self.history, self.pending_text = [], [], None
+        self.name = ndr["customer"].get("name", "")
         self.status, self.date = "open", None  # open | resolved | handoff | closed
         self.decisions = self.misses = 0
         self.reminded = self.replied = False
@@ -54,7 +59,17 @@ class Conversation:
                 return []
             self._write("opt_out")
             return self._end("closed", "opt_out")
-        self.turns.append(text)
+        self.notes, said, reply = [], text, None
+        if (self.ask and self.status != "handoff"
+                and not has(OPT_OUT, text) and not has(ABUSE, text)):
+            got = self._model(text)
+            if got:
+                if got["intent"] == "human":
+                    return self._end("handoff", "handoff")
+                said, reply = got["phrase"], got["reply"]
+                if got["intent"] == "yes" and has(NO, text):
+                    said = ""
+        self.turns.append(said)
         try:
             got = outcome(self.turns, self._serviceable)
         except Unavailable:
@@ -80,8 +95,30 @@ class Conversation:
         self.misses += 1
         if self.misses > 2:
             return self._end("handoff", "handoff")
+        if reply:
+            return [reply]
         first = self.ndr["reason_code"] == "ADDRESS_ISSUE"
         return [say(self.lang, "ADDRESS_ISSUE" if first else "unclear")]
+
+    def _model(self, text):
+        reason = self.ndr["reason_code"]
+        if smart.is_private(text, reason):
+            self.notes.append("model skipped: message may hold private data")
+            return None
+        safe = smart.mask(text, self.name)
+        context = {"reason": reason, "language": self.lang,
+                   "today": self.today().strftime("%A"),
+                   "pending_request": self.pending_text,
+                   "earlier_messages": self.history[-4:], "message": safe}
+        self.history = (self.history + [safe])[-4:]
+        try:
+            got = smart.interpret(self.ask, context)
+        except Exception as e:  # any model failure falls back to the rules
+            self.notes.append(f"model unavailable: {type(e).__name__}")
+            return None
+        if got["blocked"]:
+            self.notes.append("model reply blocked by guardrail")
+        return got
 
     def _read_back(self, p):
         i, values = LANGS.index(self.lang), dict(p)
@@ -91,6 +128,9 @@ class Conversation:
                 return self._bad_date()
             self.date = day.isoformat()
             values = {"date": day.strftime("%d/%m"), "slot": SLOT[p["slot"]][i]}
+        # Addresses are never put in what the model is told.
+        self.pending_text = p["action"] if p["action"] != "reattempt" else (
+            f"delivery {self.date} {p['slot']}")
         what = say(self.lang, p["action"], **values)
         return [say(self.lang, "confirm", what=what)]
 
@@ -111,7 +151,7 @@ class Conversation:
         except Unavailable:  # saved in the outbox; replay() will finish it
             self.turns = []
             return [say(self.lang, "saving")]
-        self.turns = []  # a later change of mind starts a new decision
+        self.turns, self.pending_text = [], None  # a change of mind starts afresh
         self.status = "closed" if p["action"] == "rto" else "resolved"
         return [say(self.lang, "done")]
 

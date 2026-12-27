@@ -4,6 +4,8 @@ The TMS is simulated and "today" is fixed to a Monday.
 """
 import collections, datetime, json, sys
 from ndr_rescue.agent import Conversation
+from ndr_rescue.server import load_env
+from ndr_rescue.smart import call_model
 
 TODAY = datetime.date(2026, 12, 21)
 
@@ -56,4 +58,9 @@ def main(path="data/sample_conversations.jsonl"):
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    args = sys.argv[1:]
+    if "--model" in args:  # needs LLM_API_KEY and LLM_MODEL in .env
+        args.remove("--model")
+        load_env()
+        Conversation.ask = staticmethod(call_model)
+    main(*args)
