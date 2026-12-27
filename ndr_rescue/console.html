@@ -1,0 +1,65 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NDR ops console</title>
+<style>
+ :root{color-scheme:light dark}
+ body{font:15px system-ui,sans-serif;margin:1rem}
+ main{display:flex;flex-wrap:wrap;gap:1rem}
+ section{flex:1 1 20rem;min-width:0}
+ input,select,button{font:inherit;padding:.35rem}
+ table{width:100%;border-collapse:collapse}
+ td{border-bottom:1px solid #8886;padding:.35rem;cursor:pointer;overflow-wrap:anywhere}
+ tr.on{background:#2a7a4b33}
+</style>
+<h2>NDR ops console</h2>
+<p id="metrics"></p>
+<main>
+<section>
+ <select id="status"><option value="">All statuses<option>open<option>human<option>handoff<option>resolved<option>closed</select>
+ <select id="reason"><option value="">All reasons<option>CUSTOMER_NOT_REACHABLE<option>ADDRESS_ISSUE<option>FUTURE_DELIVERY_REQUESTED<option>CUSTOMER_REFUSED<option>COD_NOT_READY</select>
+ <table id="list"></table>
+</section>
+<section>
+ <h3 id="title">Pick a conversation</h3>
+ <button id="takeover">Take over</button> <button id="release">Give back to agent</button>
+ <div id="log"></div>
+ <p><input id="desk" placeholder="Message as desk"> <button id="say">Send</button>
+ <p><input id="cust" placeholder="Test: reply as customer"> <button id="reply">Send</button>
+</section>
+</main>
+<script>
+let id;
+const $ = x => document.getElementById(x);
+async function call(path, body) {
+  const r = await fetch(path, {method: "POST", body: JSON.stringify(body)});
+  const data = await r.json();
+  if (!r.ok) { alert(data.error); throw new Error(data.error); }
+  return data;
+}
+async function refresh() {
+  const d = await call("/api/console/list", {status: $("status").value, reason: $("reason").value});
+  $("metrics").textContent = Object.entries(d.metrics).map(([k, v]) => k + ": " + (v ?? "no data")).join(" · ");
+  $("list").replaceChildren(...d.chats.map(c => {
+    const tr = document.createElement("tr");
+    for (const v of [c.awb, c.reason, c.status]) tr.insertCell().textContent = v;
+    if (c.id === id) tr.className = "on";
+    tr.onclick = () => { id = c.id; refresh(); };
+    return tr;
+  }));
+  if (!id) return;
+  const chat = await call("/api/console/chat", {id});
+  $("title").textContent = chat.awb + " · " + chat.status;
+  $("log").replaceChildren(...chat.events.map(e => {
+    const p = document.createElement("p");
+    p.textContent = e.kind + ": " + e.text;
+    return p;
+  }));
+}
+async function act(path, body) { if (id) { await call(path, body); refresh(); } }
+for (const a of ["takeover", "release"]) $(a).onclick = () => act("/api/console/" + a, {id});
+$("say").onclick = () => { act("/api/console/say", {id, text: $("desk").value}); $("desk").value = ""; };
+$("reply").onclick = () => { act("/api/chat/message", {conversation_id: id, text: $("cust").value}); $("cust").value = ""; };
+$("status").onchange = $("reason").onchange = refresh;
+refresh(); setInterval(refresh, 5000);
+</script>

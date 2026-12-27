@@ -1,5 +1,6 @@
 """Web chat and test hooks.  Run: python -m ndr_rescue.server
-Settings (environment or .env): TMS_API_KEY, EVAL_HOOKS=1, HOST, PORT.
+Settings (environment or .env): TMS_API_KEY, EVAL_HOOKS=1, HOST, PORT,
+OUTREACH=1, OUTREACH_LIMIT, OUTREACH_EVERY_MIN, REMIND_AFTER_MIN.
 """
 import json, os, re, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -8,6 +9,8 @@ from pathlib import Path
 from .agent import Conversation
 from .store import Store, phone_hash
 from .tms_client import TMSClient
+from .understand import PROMISE, has
+from scripts.metrics import compute
 
 BASE = "https://d2fx6o52qv8n2b.cloudfront.net"
 PAGE = Path(__file__).with_name("chat.html")
@@ -42,7 +45,7 @@ class App:
         with self.lock:
             if key not in self.clients:
                 tms = self.clients[key] = self.factory(key)
-                self.tenants[getattr(tms, "tenant", key)] = tms
+                self.tenants[tenant_of(tms)] = tms
                 threading.Thread(target=tms.replay, daemon=True).start()
             return self.clients[key]
 
@@ -51,15 +54,21 @@ class App:
         ndr = find(tms.get_ndr(awb), "reason_code", "awb")
         if ndr is None:
             raise LookupError("no NDR found for that AWB")
+        self.store.claim(tenant_of(tms), ndr.get("ndr_id", awb))
+        return self.open(tms, ndr)
+
+    def open(self, tms, ndr, priority=True):
+        awb = ndr["awb"]
         ndr.setdefault("brand", "Dellivery")
         ndr.setdefault("customer", {})
         phone = ndr["customer"].get("phone")
         ndr["phone_hash"] = phone and phone_hash(phone)
         chat = Conversation(tms, ndr)
-        if tms.shipment(awb).get("opted_out") or self.store.is_blocked(ndr["phone_hash"]):
+        if tms.shipment(awb, priority=priority).get("opted_out") or self.store.is_blocked(ndr["phone_hash"]):
             chat.status, replies = "closed", []  # never message after STOP
             self.store.log(chat, "not contacted", "opted out")
         else:
+            self.store.log(chat, "failed_at", ndr.get("attempted_at", ""))
             replies = chat.start()
         self.record(chat, replies)
         return {"conversation_id": chat.id, "awb": awb, "messages": wrap(replies)}
@@ -72,14 +81,88 @@ class App:
         for reply in replies:
             self.store.log(chat, "agent", reply)
         self.store.log(chat, "status", chat.status)
-        tenant = next(t for t, c in self.tenants.items() if c is chat.tms)
-        self.store.save(chat, tenant)
+        self.store.save(chat, tenant_of(chat.tms))
+
+    def sweep(self, key, limit=10):
+        """Contact open NDRs not yet messaged, newest first. limit 0 means all."""
+        tms, done = self.client(key), []
+        ndrs = sorted(tms.list_ndrs("open"), reverse=True,
+                      key=lambda n: n.get("attempted_at", ""))
+        for ndr in ndrs:
+            if limit and len(done) >= limit:
+                break
+            ident = tenant_of(tms), ndr.get("ndr_id", ndr["awb"])
+            if not self.store.claim(*ident):
+                continue
+            try:
+                self.open(tms, ndr, priority=False)
+                done.append(ndr["awb"])
+            except Exception as e:  # try this one again next round
+                self.store.unclaim(*ident)
+                print(f"outreach failed for {ndr['awb']}: {type(e).__name__}")
+        return done
+
+    def outreach_forever(self, key, minutes, limit):
+        while True:
+            try:
+                done = self.sweep(key, limit)
+                print(f"outreach: contacted {len(done)} {done[:10]}", flush=True)
+            except Exception as e:
+                print(f"outreach round failed: {type(e).__name__}", flush=True)
+            time.sleep(minutes * 60)
+
+    def chat_lock(self, chat_id):
+        with self.lock:
+            return self.chat_locks.setdefault(chat_id, threading.Lock())
+
+    def console_list(self, status="", reason=""):
+        rows = self.store.run(
+            "SELECT c.id, c.state FROM chats c JOIN events e ON e.chat_id=c.id"
+            " GROUP BY c.id ORDER BY MAX(e.rowid) DESC")
+        chats = []
+        for chat_id, state in rows:
+            s = json.loads(state)
+            row = {"id": chat_id, "awb": s["ndr"]["awb"], "status": s["status"],
+                   "reason": s["ndr"]["reason_code"]}
+            if status in ("", row["status"]) and reason in ("", row["reason"]):
+                chats.append(row)
+        return {"chats": chats[:200], "metrics": compute(self.store)}
+
+    def console_chat(self, chat_id):
+        chat = self.store.load(chat_id, self.tenants)
+        rows = self.store.run(
+            "SELECT kind, text FROM events WHERE chat_id=? AND kind NOT IN"
+            " ('status','failed_at') ORDER BY rowid", chat_id)
+        return {"awb": chat.ndr["awb"], "status": chat.status,
+                "events": [{"kind": k, "text": t} for k, t in rows]}
+
+    def desk(self, chat_id, action, text=""):
+        with self.chat_lock(chat_id):
+            chat = self.store.load(chat_id, self.tenants)
+            stopped = self.store.is_blocked(chat.ndr.get("phone_hash")) or any(
+                e["text"].startswith("opt_out")
+                for e in self.store.timeline(chat.ndr["awb"]) if e["kind"] == "tms")
+            if stopped:
+                raise ValueError("This customer opted out and cannot be messaged")
+            if action == "takeover":
+                chat.status = "human"
+            elif chat.status != "human":
+                raise ValueError("Take over the conversation first")
+            elif action == "release":
+                chat.status, chat.turns = "open", []
+            elif has(PROMISE, text):
+                raise ValueError("Refunds, discounts and free delivery cannot be offered")
+            if action == "say":
+                self.store.log(chat, "desk", text)
+            else:
+                self.store.log(chat, "desk action", action)
+            self.store.log(chat, "status", chat.status)
+            self.store.save(chat, tenant_of(chat.tms))
+            return {}
 
     def turn(self, chat_id, text=None):
         """A customer message, or a reminder check when text is None."""
-        with self.lock:
-            lock = self.chat_locks.setdefault(chat_id, threading.Lock())
-        with lock:
+        with self.chat_lock(chat_id):
             chat = self.store.load(chat_id, self.tenants)
             if text is None:
                 before = chat.status, chat.reminded
@@ -124,7 +207,17 @@ class App:
         if path == "/api/chat/shipment":
             return {"tms": self.client(key).shipment(body["awb"]),
                     "agent_timeline": self.store.timeline(body["awb"])}
+        if path == "/api/console/list":
+            return self.console_list(body["status"], body["reason"])
+        if path == "/api/console/chat":
+            return self.console_chat(body["id"])
+        if m := re.fullmatch(r"/api/console/(takeover|release|say)", path):
+            return self.desk(body["id"], m[1], body.get("text", ""))
         raise FileNotFoundError
+
+
+def tenant_of(tms):
+    return getattr(tms, "tenant", "test")
 
 
 def wrap(replies):
@@ -142,15 +235,16 @@ def make_server(app, host="127.0.0.1", port=8000):
 
         def do_GET(self):
             # The browser chat uses your own key, so it is for this computer only.
-            if self.path == "/" and host == "127.0.0.1":
-                self.reply(200, PAGE.read_bytes(), "text/html")
+            pages = {"/": PAGE, "/console": PAGE.with_name("console.html")}
+            if self.path in pages and host == "127.0.0.1":
+                self.reply(200, pages[self.path].read_bytes(), "text/html")
             else:
                 self.reply(404, b"{}")
 
         def do_POST(self):
             status, result = 200, None
             try:
-                if host != "127.0.0.1" and self.path.startswith("/api/chat/"):
+                if host != "127.0.0.1" and self.path.startswith(("/api/chat/", "/api/console/")):
                     raise FileNotFoundError
                 length = min(int(self.headers.get("Content-Length", 0)), 10_000)
                 result = app.route(self.path, json.loads(self.rfile.read(length)))
@@ -176,5 +270,10 @@ if __name__ == "__main__":
     app.client(os.environ["TMS_API_KEY"])  # so saved chats can resume
     minutes = float(os.environ.get("REMIND_AFTER_MIN", 30))
     threading.Thread(target=app.remind_forever, args=(minutes,), daemon=True).start()
-    print(f"Open http://{host}:{port}")
+    if os.environ.get("OUTREACH") == "1":
+        threading.Thread(target=app.outreach_forever, daemon=True, args=(
+            os.environ["TMS_API_KEY"],
+            float(os.environ.get("OUTREACH_EVERY_MIN", 5)),
+            int(os.environ.get("OUTREACH_LIMIT", 10)))).start()
+    print(f"Open http://{host}:{port}", flush=True)
     make_server(app, host, port).serve_forever()

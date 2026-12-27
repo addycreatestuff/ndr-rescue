@@ -15,7 +15,9 @@ class Store:
         self.db.executescript(
             "CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, tenant TEXT, state TEXT);"
             "CREATE TABLE IF NOT EXISTS events(at REAL, chat_id TEXT, awb TEXT, kind TEXT, text TEXT);"
-            "CREATE TABLE IF NOT EXISTS blocked(phone TEXT PRIMARY KEY);")
+            "CREATE TABLE IF NOT EXISTS blocked(phone TEXT PRIMARY KEY);"
+            "CREATE TABLE IF NOT EXISTS contacted(tenant TEXT, ndr_id TEXT,"
+            " PRIMARY KEY(tenant, ndr_id));")
 
     def run(self, sql, *args):
         with self.lock, self.db:
@@ -56,6 +58,15 @@ class Store:
             "SELECT c.id FROM chats c JOIN events e ON e.chat_id=c.id"
             " GROUP BY c.id HAVING MAX(e.at) < ?", cutoff)
         return [r[0] for r in rows]
+
+    def claim(self, tenant, ndr_id):
+        """True only the first time, so no NDR is messaged twice."""
+        with self.lock, self.db:
+            return self.db.execute("INSERT OR IGNORE INTO contacted VALUES(?,?)",
+                                   (tenant, ndr_id)).rowcount == 1
+
+    def unclaim(self, tenant, ndr_id):
+        self.run("DELETE FROM contacted WHERE tenant=? AND ndr_id=?", tenant, ndr_id)
 
     def block(self, hashed):
         if hashed:

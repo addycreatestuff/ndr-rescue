@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 
 from .messages import DAY, LANGS, SLOT, say
 from .tms_client import IST, Rejected, Unavailable, allowed_dates
-from .understand import PROMISE, has, outcome
+from .understand import OPT_OUT, PROMISE, has, outcome
 
 
 def language(text, current):
@@ -49,6 +49,11 @@ class Conversation:
             return []
         self.replied = True
         self.lang = language(text, self.lang)
+        if self.status == "human":  # the desk replies; STOP still applies
+            if not has(OPT_OUT, text):
+                return []
+            self._write("opt_out")
+            return self._end("closed", "opt_out")
         self.turns.append(text)
         try:
             got = outcome(self.turns, self._serviceable)

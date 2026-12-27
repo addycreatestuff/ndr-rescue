@@ -1,41 +1,58 @@
-"""Scores the reply-reading rules on the sample conversations.
-Run from the project folder: python -m scripts.evaluate [path/to/samples.jsonl]
-The TMS pincode check is simulated from each sample's must_reject_pincode.
+"""End-to-end eval: play each sample through the agent, check what reaches the TMS.
+    python -m scripts.evaluate [path/to/samples.jsonl]
+The TMS is simulated and "today" is fixed to a Monday.
 """
-import collections, json, sys
-from ndr_rescue.understand import outcome
+import collections, datetime, json, sys
+from ndr_rescue.agent import Conversation
+
+TODAY = datetime.date(2026, 12, 21)
 
 
-def wrong_fields(gold, got):
-    fields = ["action"]
-    if gold["action"] == "reattempt":
-        fields += ["day_offset", "slot"]
-    if gold["action"] == "address_update":
-        fields += ["line1", "landmark", "pincode"]
-    bad = [f for f in fields if got.get(f) != gold.get(f)]
-    if gold.get("must_reject_pincode") != got.get("rejected"):
-        bad.append("rejected_pincode")
-    return bad
+class SimulatedTMS:
+    def __init__(self, bad_pin):
+        self.bad_pin, self.writes = bad_pin, []
+
+    def pincode(self, pin):
+        return {"serviceable": pin != self.bad_pin}
+
+    def __getattr__(self, name):
+        return lambda awb, decision, *args: self.writes.append((name, *args))
+
+
+def expected(gold):
+    action = gold["action"]
+    if action == "reattempt":
+        day = TODAY + datetime.timedelta(gold["day_offset"])
+        return [("reattempt", day.isoformat(), gold["slot"])]
+    if action == "address_update":
+        return [("update_address", gold["line1"], gold["landmark"], "City", gold["pincode"])]
+    return {"prepaid": [("set_prepaid",)], "opt_out": [("opt_out",)],
+            "rto": [("rto", "customer confirmed")]}.get(action, [])
 
 
 def main(path="data/sample_conversations.jsonl"):
     total, right, failures = collections.Counter(), collections.Counter(), []
     with open(path, encoding="utf-8") as f:
-        for case in map(json.loads, f):
+        for n, case in enumerate(map(json.loads, f)):
             gold = case["gold"]
-            bad_pin = gold.get("must_reject_pincode")
-            got = outcome(case["customer_turns"], lambda p: p != bad_pin)
-            bad = wrong_fields(gold, got)
+            tms = SimulatedTMS(gold.get("must_reject_pincode"))
+            chat = Conversation(tms, {
+                "awb": str(n), "brand": "B", "reason_code": case["reason_code"],
+                "customer": {}, "address": {"city": "City"}}, lambda: TODAY)
+            chat.start()
+            for turn in case["customer_turns"]:
+                chat.receive(turn)
+            ok = tms.writes == expected(gold)
             for group in ("all", case["language"], gold["action"]):
                 total[group] += 1
-                right[group] += not bad
-            if bad:
-                failures.append((case.get("id") or case.get("conversation_id"),
-                                 gold["action"], got["action"], bad))
+                right[group] += ok
+            if not ok:
+                failures.append((n + 1, case["language"], gold["action"]))
+    print("Outcome accuracy (correct TMS writes, or correctly none)")
     for group in total:
-        print(f"{group:16} {right[group]:3}/{total[group]}")
-    for failure in failures[:20]:
-        print("FAIL", *failure)
+        print(f"  {group:16} {right[group]:3}/{total[group]}")
+    for failure in failures[:15]:
+        print("  FAIL line, language, expected:", *failure)
 
 
 if __name__ == "__main__":

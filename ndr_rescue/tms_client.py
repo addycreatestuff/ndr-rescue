@@ -143,8 +143,8 @@ class TMSClient:
     def get_ndr(self, awb):
         return self.get("/v1/ndr", {"awb": awb})
 
-    def shipment(self, awb):
-        return self.get(self._shipment(awb))
+    def shipment(self, awb, priority=True):
+        return self.get(self._shipment(awb), priority=priority)
 
     def pincode(self, pincode):
         return self.get("/v1/pincodes/" + urllib.parse.quote(str(pincode), safe=""))
