@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NDR Rescue test chat</title>
+<style>
+ :root{color-scheme:light dark}
+ body{font:16px system-ui,sans-serif;max-width:40rem;margin:1rem auto;padding:0 1rem}
+ input,select,button{font:inherit;padding:.4rem}
+ p{padding:.5rem .8rem;border:1px solid #8886;border-radius:.8rem;width:fit-content}
+ p.me{margin-left:auto;background:#2a7a4b;color:#fff}
+ pre{overflow:auto;border:1px solid #8886;padding:.5rem}
+</style>
+<select id="reason"><option>CUSTOMER_NOT_REACHABLE<option>ADDRESS_ISSUE<option>FUTURE_DELIVERY_REQUESTED<option>CUSTOMER_REFUSED<option>COD_NOT_READY</select>
+<select id="language"><option>en<option>hi<option>ta</select>
+<button id="start">New test shipment</button>
+<div id="log"></div>
+<input id="text" placeholder="Reply as the customer"> <button id="send">Send</button>
+<button id="check">Check TMS</button>
+<pre id="tms"></pre>
+<script>
+let chat;
+const $ = id => document.getElementById(id);
+function add(text, me) {
+  const p = document.createElement("p");
+  p.textContent = text; if (me) p.className = "me";
+  $("log").append(p);
+}
+async function call(path, body) {
+  const r = await fetch("/api/chat/" + path, {method: "POST", body: JSON.stringify(body)});
+  const data = await r.json();
+  if (!r.ok) { add("Error: " + data.error); throw new Error(data.error); }
+  return data;
+}
+$("start").onclick = async () => {
+  $("log").textContent = ""; $("tms").textContent = "";
+  chat = await call("start", {reason_code: $("reason").value, language: $("language").value});
+  add("Shipment " + chat.awb);
+  chat.messages.forEach(m => add(m.text));
+};
+$("send").onclick = async () => {
+  const text = $("text").value.trim();
+  if (!chat || !text) return;
+  add(text, true); $("text").value = "";
+  const data = await call("message", {conversation_id: chat.conversation_id, text});
+  data.messages.forEach(m => add(m.text));
+};
+$("text").onkeydown = e => { if (e.key === "Enter") $("send").click(); };
+$("check").onclick = async () => {
+  if (chat) $("tms").textContent = JSON.stringify(await call("shipment", {awb: chat.awb}), null, 2);
+};
+</script>
